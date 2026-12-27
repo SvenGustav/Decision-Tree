@@ -200,8 +200,8 @@ export function Toolbar() {
       {/* Legend */}
       <div
         aria-label="Node type legend"
+        className="toolbar-legend"
         style={{ 
-          display: 'flex', 
           gap: 14, 
           alignItems: 'center', 
           marginRight: 12,
