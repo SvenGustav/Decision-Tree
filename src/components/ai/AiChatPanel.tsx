@@ -11,6 +11,15 @@ import {
   type LmStudioConfig,
   type ChatMessage,
 } from '../../services/lmStudio'
+import {
+  buildNodesEdges,
+  checkChanges,
+  extractPatch,
+  stripPatchBlocks,
+  type AiChange,
+  type AiPatch,
+  type AiTreeNode,
+} from '../../services/aiPatch'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -24,30 +33,6 @@ interface Message {
   isStructured?: boolean
   /** Parsed action from structured output */
   structuredAction?: AiPatch
-}
-
-interface AiPatch {
-  action: 'update_tree' | 'build_tree'
-  changes?: AiChange[]
-  tree?: AiTreeNode
-}
-
-interface AiChange {
-  type: 'updateEdge' | 'updateNode'
-  id: string
-  probability?: number
-  payoff?: number
-  label?: string
-}
-
-interface AiTreeNode {
-  label: string
-  kind: 'decision' | 'chance' | 'terminal'
-  payoff?: number
-  edgeLabel?: string
-  edgeProbability?: number
-  edgePayoff?: number
-  children?: AiTreeNode[]
 }
 
 // ─── System prompt ─────────────────────────────────────────────────────────────
@@ -117,105 +102,6 @@ ${edgesSummary || '  (empty)'}
 5. Sensitivity insight — note which variables most affect the EMV.
 
 Be concise. Always end with the JSON block when tree changes are involved.`
-}
-
-// ─── Tree builder ──────────────────────────────────────────────────────────────
-
-const TYPE_MAP = {
-  decision: 'decisionNode',
-  chance: 'chanceNode',
-  terminal: 'terminalNode',
-} as const
-
-function buildNodesEdges(aiTree: AiTreeNode): { nodes: TreeNode[]; edges: TreeEdge[] } {
-  const nodes: TreeNode[] = []
-  const edges: TreeEdge[] = []
-  let leafCount = 0
-
-  function uid(prefix: string) {
-    return `${prefix}-${Math.random().toString(36).slice(2, 8)}`
-  }
-
-  function layout(aiNode: AiTreeNode, depth: number): { id: string; y: number } {
-    const id = uid(`ai-${aiNode.kind[0]}`)
-    const x = depth * 240 + 80
-
-    if (!aiNode.children || aiNode.children.length === 0) {
-      const y = leafCount * 120 + 80
-      leafCount++
-      nodes.push({
-        id,
-        type: TYPE_MAP[aiNode.kind],
-        position: { x, y },
-        data: { kind: aiNode.kind, label: aiNode.label, payoff: aiNode.payoff },
-      })
-      return { id, y }
-    }
-
-    const childInfo = aiNode.children.map((child) => layout(child, depth + 1))
-    const y = (childInfo[0].y + childInfo[childInfo.length - 1].y) / 2
-
-    nodes.push({
-      id,
-      type: TYPE_MAP[aiNode.kind],
-      position: { x, y },
-      data: { kind: aiNode.kind, label: aiNode.label, payoff: aiNode.payoff },
-    })
-
-    aiNode.children.forEach((child, i) => {
-      edges.push({
-        id: uid('ai-e'),
-        source: id,
-        target: childInfo[i].id,
-        data: {
-          label: child.edgeLabel ?? child.label,
-          probability: child.edgeProbability,
-          payoff: child.edgePayoff ?? 0,
-        },
-      })
-    })
-
-    return { id, y }
-  }
-
-  layout(aiTree, 0)
-  return { nodes, edges }
-}
-
-// ─── JSON patch extraction ─────────────────────────────────────────────────────
-
-function extractPatch(content: string): AiPatch | null {
-  // Strategy 1: look for the LAST ```json ... ``` fenced block
-  const fenced = [...content.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)]
-  for (let i = fenced.length - 1; i >= 0; i--) {
-    try {
-      const p = JSON.parse(fenced[i][1]) as AiPatch
-      if (p.action === 'update_tree' || p.action === 'build_tree') return p
-    } catch { /* skip */ }
-  }
-
-  // Strategy 2: find the last occurrence of {"action": even without fences
-  // Walk backwards through all JSON-like substrings
-  const raw = [...content.matchAll(/\{\s*"action"\s*:/g)]
-  for (let i = raw.length - 1; i >= 0; i--) {
-    const start = raw[i].index!
-    // Try increasingly long substrings to find valid JSON
-    for (let end = start + 20; end <= content.length; end += 20) {
-      try {
-        const p = JSON.parse(content.slice(start, end)) as AiPatch
-        if (p.action === 'update_tree' || p.action === 'build_tree') return p
-      } catch { /* keep growing */ }
-    }
-  }
-  return null
-}
-
-/** Strips JSON patch blocks (fenced or bare) from the visible message text */
-function stripPatchBlocks(content: string): string {
-  return content
-    .replace(/```(?:json)?\s*\{\s*"action"\s*:[\s\S]*?```/g, '')
-    .replace(/\{\s*"action"\s*:\s*"(?:update_tree|build_tree)"[\s\S]*?(?=\n\n|$)/g, '')
-    .trim()
 }
 
 // ─── Color tokens ──────────────────────────────────────────────────────────────
@@ -300,13 +186,13 @@ function MessageText({ text }: { text: string }) {
       )
     } else if (/^##\s+/.test(line)) {
       nodes.push(
-        <div key={i} style={{ fontWeight: 700, fontSize: 13, color: '#e2e8f0', marginTop: 10, marginBottom: 3 }}>
+        <div key={i} style={{ fontWeight: 700, fontSize: 13, color: C.msgAiText, marginTop: 10, marginBottom: 3 }}>
           {stripInline(line.replace(/^##\s+/, ''))}
         </div>,
       )
     } else if (/^#\s+/.test(line)) {
       nodes.push(
-        <div key={i} style={{ fontWeight: 700, fontSize: 14, color: '#f1f5f9', marginTop: 10, marginBottom: 3 }}>
+        <div key={i} style={{ fontWeight: 700, fontSize: 14, color: C.msgAiText, marginTop: 10, marginBottom: 3 }}>
           {stripInline(line.replace(/^#\s+/, ''))}
         </div>,
       )
@@ -390,8 +276,8 @@ function PatchCard({
       style={{
         marginTop: 10,
         borderRadius: 8,
-        border: `1px solid ${applied ? '#166534' : '#334155'}`,
-        background: applied ? '#052e16' : '#172033',
+        border: `1px solid ${applied ? C.success : C.border}`,
+        background: applied ? '#ecfdf5' : '#eff6ff',
         padding: '10px 12px',
         display: 'flex',
         alignItems: 'center',
@@ -399,7 +285,7 @@ function PatchCard({
       }}
     >
       <Zap size={14} color={applied ? C.success : C.accent} style={{ flexShrink: 0 }} />
-      <span style={{ flex: 1, fontSize: 12, color: applied ? '#86efac' : C.label }}>{label}</span>
+      <span style={{ flex: 1, fontSize: 12, color: applied ? C.success : C.msgAiText }}>{label}</span>
       {applied ? (
         <span style={{ fontSize: 11, color: C.success, display: 'flex', alignItems: 'center', gap: 4 }}>
           <CheckCircle size={12} /> Applied
@@ -478,7 +364,7 @@ function MessageBubble({
             width: 28,
             height: 28,
             borderRadius: '50%',
-            background: '#172033',
+            background: '#eff6ff',
             border: `1px solid ${C.border}`,
             display: 'flex',
             alignItems: 'center',
@@ -548,7 +434,7 @@ function MessageBubble({
                 alignItems: 'center',
                 gap: 4,
               }}
-              onMouseEnter={(e) => { e.currentTarget.style.borderColor = C.accent; e.currentTarget.style.color = '#e2e8f0' }}
+              onMouseEnter={(e) => { e.currentTarget.style.borderColor = C.accent; e.currentTarget.style.color = C.msgAiText }}
               onMouseLeave={(e) => { e.currentTarget.style.borderColor = C.inputBorder; e.currentTarget.style.color = C.label }}
             >
               <Zap size={11} /> Apply this to tree
@@ -621,7 +507,7 @@ function SettingsPanel({
               border: `1px solid ${C.inputBorder}`,
               borderRadius: 6,
               padding: '5px 9px',
-              color: '#e2e8f0',
+              color: C.msgAiText,
               fontSize: 12,
               fontFamily: 'monospace',
               outline: 'none',
@@ -677,7 +563,7 @@ function SettingsPanel({
                 border: `1px solid ${C.inputBorder}`,
                 borderRadius: 6,
                 padding: '5px 28px 5px 9px',
-                color: '#e2e8f0',
+                color: C.msgAiText,
                 fontSize: 12,
                 appearance: 'none',
                 outline: 'none',
@@ -708,7 +594,7 @@ function SettingsPanel({
               border: `1px solid ${C.inputBorder}`,
               borderRadius: 6,
               padding: '5px 9px',
-              color: '#e2e8f0',
+              color: C.msgAiText,
               fontSize: 12,
               fontFamily: 'monospace',
               outline: 'none',
@@ -772,7 +658,7 @@ function SettingsPanel({
             ? <ToggleRight size={16} color={C.success} style={{ flexShrink: 0 }} />
             : <ToggleLeft size={16} color={C.muted} style={{ flexShrink: 0 }} />}
           <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: config.structuredOutput ? '#86efac' : '#e2e8f0' }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: config.structuredOutput ? C.success : C.msgAiText }}>
               Structured Output {config.structuredOutput ? '(on)' : '(off)'}
             </div>
             <div style={{ fontSize: 10, color: C.muted, marginTop: 1 }}>
@@ -941,23 +827,22 @@ export function AiChatPanel() {
   )
 
   function handleApplyPatch(msgId: string, patch: AiPatch) {
-    if (patch.action === 'update_tree' && patch.changes) {
-      for (const change of patch.changes) {
-        const { type, id, ...data } = change
-        if (type === 'updateEdge') {
-          updateEdgeData(id, data as Parameters<typeof updateEdgeData>[1])
-        } else if (type === 'updateNode') {
-          updateNodeData(id, data as Parameters<typeof updateNodeData>[1])
+    try {
+      if (patch.action === 'build_tree') {
+        if (!patch.tree) throw new Error('The answer has no tree in it')
+        loadSnapshot(buildNodesEdges(patch.tree))
+      } else {
+        const { valid, problems } = checkChanges(patch.changes ?? [], nodes, edges)
+        for (const { type, id, ...data } of valid) {
+          if (type === 'updateEdge') updateEdgeData(id, data)
+          else updateNodeData(id, data)
         }
+        if (problems.length > 0) alert(`Not everything could be applied:\n${problems.join('\n')}`)
+        if (valid.length === 0) return
       }
-    } else if (patch.action === 'build_tree' && patch.tree) {
-      try {
-        const { nodes: newNodes, edges: newEdges } = buildNodesEdges(patch.tree)
-        loadSnapshot({ nodes: newNodes, edges: newEdges })
-      } catch (err) {
-        alert(`Failed to build tree: ${err instanceof Error ? err.message : String(err)}`)
-        return
-      }
+    } catch (err) {
+      alert(`Failed to change the tree: ${err instanceof Error ? err.message : String(err)}`)
+      return
     }
     setAppliedPatchIds((prev) => new Set([...prev, msgId]))
   }
@@ -1015,7 +900,7 @@ export function AiChatPanel() {
           }}
         >
           <Bot size={14} color={C.accent} />
-          <span style={{ fontWeight: 700, fontSize: 13, color: '#f1f5f9', flex: 1 }}>
+          <span style={{ fontWeight: 700, fontSize: 13, color: C.msgAiText, flex: 1 }}>
             AI Assistant
           </span>
           <span style={{ fontSize: 11, color: C.muted, marginRight: 4 }}>LM Studio</span>
@@ -1029,7 +914,7 @@ export function AiChatPanel() {
                 border: '1px solid rgba(239,68,68,0.3)',
                 borderRadius: 5,
                 padding: '2px 8px',
-                color: '#fca5a5',
+                color: C.error,
                 fontSize: 11,
                 cursor: 'pointer',
                 fontFamily: 'inherit',
@@ -1071,7 +956,7 @@ export function AiChatPanel() {
               alignItems: 'center',
               color: C.muted,
             }}
-            onMouseEnter={(e) => (e.currentTarget.style.color = '#f1f5f9')}
+            onMouseEnter={(e) => (e.currentTarget.style.color = C.msgAiText)}
             onMouseLeave={(e) => (e.currentTarget.style.color = C.muted)}
           >
             <X size={14} />
@@ -1135,7 +1020,7 @@ export function AiChatPanel() {
                 opacity: streaming ? 0.5 : 1,
                 whiteSpace: 'nowrap',
               }}
-              onMouseEnter={(e) => { if (!streaming) { e.currentTarget.style.background = C.inputBg; e.currentTarget.style.borderColor = C.accent; e.currentTarget.style.color = '#e2e8f0' } }}
+              onMouseEnter={(e) => { if (!streaming) { e.currentTarget.style.background = C.inputBg; e.currentTarget.style.borderColor = C.accent; e.currentTarget.style.color = C.msgAiText } }}
               onMouseLeave={(e) => { e.currentTarget.style.background = C.chipBg; e.currentTarget.style.borderColor = C.inputBorder; e.currentTarget.style.color = C.label }}
             >
               {qp.label}
@@ -1174,7 +1059,7 @@ export function AiChatPanel() {
               border: `1px solid ${C.inputBorder}`,
               borderRadius: 8,
               padding: '7px 11px',
-              color: '#e2e8f0',
+              color: C.msgAiText,
               fontSize: 13,
               resize: 'none',
               outline: 'none',

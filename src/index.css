@@ -37,6 +37,17 @@ html, body, #root {
   stroke-width: 2.5;
 }
 
+/* The legend repeats the colours of the Add buttons. Drop it before it pushes Clear off the screen. */
+.toolbar-legend {
+  display: flex;
+}
+
+@media (max-width: 1500px) {
+  .toolbar-legend {
+    display: none;
+  }
+}
+
 /* Custom scrollbar */
 ::-webkit-scrollbar {
   width: 6px;

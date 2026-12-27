@@ -1,8 +1,8 @@
 import { useState, useMemo } from 'react'
-import { X, TrendingUp, Activity, BarChart3, Wind, GitBranch } from 'lucide-react'
+import { X, TrendingUp, Activity, AlertTriangle, BarChart3, Wind, GitBranch } from 'lucide-react'
 import { useTreeStore } from '../../store/treeStore'
-import { enumeratePaths, tornadoAnalysis, getSensitivityVariables } from '../../engine/sensitivity'
-import { computeEMV } from '../../engine/emv'
+import { buildRiskProfile, enumeratePaths, tornadoAnalysis, getSensitivityVariables } from '../../engine/sensitivity'
+import { buildChildren, computeEMV, findInvalidChanceNodes, findRoot, reachableFrom } from '../../engine/emv'
 import { RiskProfileChart } from './RiskProfileChart'
 import { TornadoChart } from './TornadoChart'
 import { SensitivityDetail } from './SensitivityDetail'
@@ -12,24 +12,42 @@ import { palette } from '../../theme'
 type Tab = 'riskProfile' | 'sensitivity' | 'sensitivityDetail'
 
 export function AnalysisModal() {
-  const { analysisOpen, setAnalysisOpen, nodes, edges, selectedNodeId } = useTreeStore()
+  const analysisOpen = useTreeStore((s) => s.analysisOpen)
+  // Mounted only while it is open, so that editing the tree does not rerun every analysis
+  return analysisOpen ? <AnalysisDialog /> : null
+}
+
+function AnalysisDialog() {
+  const { setAnalysisOpen, nodes, edges, selectedNodeId } = useTreeStore()
   const [activeTab, setActiveTab] = useState<Tab>('riskProfile')
   const [bayesianOpen, setBayesianOpen] = useState(false)
 
-  const hasParent = useMemo(() => new Set(edges.map((e) => e.target)), [edges])
-  const rootNode = useMemo(() => nodes.find((n) => !hasParent.has(n.id)), [nodes, hasParent])
-  
+  const rootNode = useMemo(() => findRoot(nodes, edges), [nodes, edges])
+
+  const warnings = useMemo(() => {
+    if (!rootNode) return []
+    const connected = reachableFrom(rootNode.id, buildChildren(nodes, edges))
+    const list = findInvalidChanceNodes(nodes, edges)
+      .filter(({ node }) => connected.has(node.id))
+      .map(
+        ({ node, sum }) =>
+          `The branches of "${node.data.label}" sum to ${parseFloat((sum * 100).toFixed(2))}%, not 100%. The figures below are not reliable until that is fixed.`,
+      )
+    const loose = nodes.length - connected.size
+    if (loose > 0) {
+      list.push(`${loose} ${loose === 1 ? 'node is' : 'nodes are'} not connected to "${rootNode.data.label}" and left out.`)
+    }
+    return list
+  }, [nodes, edges, rootNode])
+
   const baseEmv = useMemo(() => {
     if (!rootNode) return 0
     const { emvMap } = computeEMV(nodes, edges)
     return emvMap.get(rootNode.id) ?? 0
   }, [nodes, edges, rootNode])
 
-  const paths = useMemo(() => enumeratePaths(nodes, edges), [nodes, edges])
-  const tornado = useMemo(
-    () => tornadoAnalysis(nodes, edges, baseEmv),
-    [nodes, edges, baseEmv]
-  )
+  const riskProfile = useMemo(() => buildRiskProfile(enumeratePaths(nodes, edges)), [nodes, edges])
+  const tornado = useMemo(() => tornadoAnalysis(nodes, edges), [nodes, edges])
 
   const sensitivityVars = useMemo(
     () => getSensitivityVariables(nodes, edges),
@@ -42,8 +60,6 @@ export function AnalysisModal() {
     const node = nodes.find(n => n.id === selectedNodeId)
     return node?.data.kind === 'chance' ? node : null
   }, [selectedNodeId, nodes])
-
-  if (!analysisOpen) return null
 
   return (
     <>
@@ -195,7 +211,27 @@ export function AnalysisModal() {
 
           {/* Content */}
           <div style={{ flex: 1, overflowY: 'auto', padding: '24px' }}>
-            {activeTab === 'riskProfile' && <RiskProfileChart paths={paths} />}
+            {warnings.map((warning) => (
+              <div
+                key={warning}
+                role="alert"
+                style={{
+                  display: 'flex',
+                  gap: 8,
+                  marginBottom: 16,
+                  padding: '10px 12px',
+                  borderRadius: 6,
+                  border: `1px solid ${palette.warning}30`,
+                  background: `${palette.warning}10`,
+                  fontSize: 12,
+                  color: palette.gray[700],
+                }}
+              >
+                <AlertTriangle size={14} color={palette.warning} style={{ flexShrink: 0, marginTop: 1 }} />
+                {warning}
+              </div>
+            ))}
+            {activeTab === 'riskProfile' && <RiskProfileChart profile={riskProfile} />}
             {activeTab === 'sensitivity' && <TornadoChart entries={tornado} baseEmv={baseEmv} />}
             {activeTab === 'sensitivityDetail' && (
               <SensitivityDetail 

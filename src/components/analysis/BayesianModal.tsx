@@ -1,7 +1,9 @@
-import { useState, useMemo } from 'react'
+import { useState } from 'react'
 import { X, RotateCcw, Calculator, AlertCircle, CheckCircle } from 'lucide-react'
 import { useTreeStore } from '../../store/treeStore'
-import { bayesianSwap, restorePriors, getBayesianState } from '../../engine/bayesian'
+import { bayesianSwap, evidenceProbability, restorePriors, getBayesianState } from '../../engine/bayesian'
+import { PROBABILITY_TOLERANCE, probabilitySum } from '../../engine/emv'
+import { NumberInput } from '../panels/NumberInput'
 import { palette } from '../../theme'
 
 interface BayesianModalProps {
@@ -10,57 +12,38 @@ interface BayesianModalProps {
   nodeId: string | null
 }
 
+/** The dialog is mounted when it opens, so its fields always start from the current state of the node. */
 export function BayesianModal({ isOpen, onClose, nodeId }: BayesianModalProps) {
-  const { nodes, edges, loadSnapshot } = useTreeStore()
-  const [likelihoods, setLikelihoods] = useState<Record<string, number>>({})
+  if (!isOpen || !nodeId) return null
+  return <BayesianDialog key={nodeId} onClose={onClose} nodeId={nodeId} />
+}
+
+function BayesianDialog({ onClose, nodeId }: { onClose: () => void; nodeId: string }) {
+  const { nodes, edges, setEdges } = useTreeStore()
+  const outgoingEdges = edges.filter(e => e.source === nodeId)
+  const [likelihoods, setLikelihoods] = useState<Record<string, number>>(() =>
+    Object.fromEntries(outgoingEdges.map(e => [e.id, e.data?.bayesLikelihood ?? 0.5])),
+  )
   const [showResults, setShowResults] = useState(false)
 
-  const chanceNode = useMemo(() => {
-    if (!nodeId) return null
-    return nodes.find(n => n.id === nodeId && n.data.kind === 'chance')
-  }, [nodes, nodeId])
+  const chanceNode = nodes.find(n => n.id === nodeId && n.data.kind === 'chance')
+  if (!chanceNode) return null
 
-  const outgoingEdges = useMemo(() => {
-    if (!nodeId) return []
-    return edges.filter(e => e.source === nodeId)
-  }, [edges, nodeId])
-
-  // Initialize likelihoods when modal opens
-  useMemo(() => {
-    const initial: Record<string, number> = {}
-    for (const edge of outgoingEdges) {
-      initial[edge.id] = edge.data?.bayesLikelihood ?? 0.5
-    }
-    setLikelihoods(initial)
-    setShowResults(false)
-  }, [outgoingEdges])
-
-  const bayesianState = useMemo(() => {
-    if (!nodeId) return null
-    return getBayesianState(nodeId, nodes, edges)
-  }, [nodeId, nodes, edges])
-
-  if (!isOpen || !chanceNode) return null
-
-  const totalLikelihood = Object.values(likelihoods).reduce((a, b) => a + b, 0)
-  const isValid = totalLikelihood > 0
+  const bayesianState = getBayesianState(nodeId, nodes, edges)
+  const isValid = evidenceProbability(nodeId, edges, likelihoods) > 0
 
   const handleApply = () => {
-    if (!isValid || !nodeId) return
-    const { newEdges } = bayesianSwap(nodeId, nodes, edges, likelihoods)
-    loadSnapshot({ nodes, edges: newEdges })
+    setEdges(bayesianSwap(nodeId, edges, likelihoods))
     setShowResults(true)
   }
 
   const handleRestore = () => {
-    if (!nodeId) return
-    const newEdges = restorePriors(nodeId, edges)
-    loadSnapshot({ nodes, edges: newEdges })
+    setEdges(restorePriors(nodeId, edges))
     setShowResults(false)
   }
 
-  const probTotal = outgoingEdges.reduce((sum, e) => sum + (e.data?.probability ?? 0), 0)
-  const isProbValid = Math.abs(probTotal - 1) < 0.001
+  const probTotal = probabilitySum(edges, nodeId)
+  const isProbValid = Math.abs(probTotal - 1) <= PROBABILITY_TOLERANCE
 
   return (
     <div
@@ -97,7 +80,7 @@ export function BayesianModal({ isOpen, onClose, nodeId }: BayesianModalProps) {
             justifyContent: 'space-between',
             padding: '16px 20px',
             borderBottom: `1px solid ${palette.gray[200]}`,
-            background: `linear-gradient(135deg, ${palette.chance.base} 0%, ${palette.chance.border} 100%)`,
+            background: palette.chance.optimal,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -169,7 +152,7 @@ export function BayesianModal({ isOpen, onClose, nodeId }: BayesianModalProps) {
                     <span style={{ fontSize: 13, color: palette.gray[700] }}>
                       {edge.data?.label || targetNode?.data.label || 'Branch'}
                     </span>
-                    <span style={{ fontSize: 13, fontWeight: 600, color: palette.chance.base }}>
+                    <span style={{ fontSize: 13, fontWeight: 600, color: palette.chance.optimal }}>
                       {(prior * 100).toFixed(1)}%
                     </span>
                   </div>
@@ -194,7 +177,7 @@ export function BayesianModal({ isOpen, onClose, nodeId }: BayesianModalProps) {
                 return (
                   <div key={edge.id} style={{
                     display: 'grid',
-                    gridTemplateColumns: '1fr 100px',
+                    gridTemplateColumns: '1fr 220px',
                     gap: 12,
                     alignItems: 'center',
                   }}>
@@ -212,18 +195,14 @@ export function BayesianModal({ isOpen, onClose, nodeId }: BayesianModalProps) {
                           ...prev,
                           [edge.id]: parseFloat(e.target.value)
                         }))}
-                        style={{ flex: 1 }}
+                        style={{ flex: 1, minWidth: 0 }}
                       />
-                      <input
-                        type="number"
+                      <NumberInput
                         min={0}
                         max={1}
                         step={0.01}
                         value={value}
-                        onChange={(e) => setLikelihoods(prev => ({
-                          ...prev,
-                          [edge.id]: parseFloat(e.target.value) || 0
-                        }))}
+                        onValueChange={(likelihood) => setLikelihoods(prev => ({ ...prev, [edge.id]: likelihood }))}
                         style={{
                           width: 60,
                           padding: '6px 8px',
@@ -249,7 +228,7 @@ export function BayesianModal({ isOpen, onClose, nodeId }: BayesianModalProps) {
             }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
                 <CheckCircle size={18} color={palette.chance.optimal} />
-                <span style={{ fontSize: 14, fontWeight: 600, color: palette.chance.base }}>
+                <span style={{ fontSize: 14, fontWeight: 600, color: palette.chance.optimal }}>
                   Posterior Probabilities Calculated
                 </span>
               </div>
@@ -310,9 +289,10 @@ export function BayesianModal({ isOpen, onClose, nodeId }: BayesianModalProps) {
           <button
             onClick={handleApply}
             disabled={!isValid}
+            title={isValid ? undefined : 'With these likelihoods the evidence cannot happen'}
             style={{
               padding: '10px 20px',
-              background: isValid ? palette.chance.base : palette.gray[400],
+              background: isValid ? palette.chance.optimal : palette.gray[400],
               border: 'none',
               borderRadius: 6,
               color: 'white',

@@ -12,8 +12,6 @@ export interface TreeNodeData extends Record<string, unknown> {
   emv?: number
   /** Whether this node sits on the optimal decision path */
   isOptimal?: boolean
-  /** Prior probabilities for Bayesian analysis (stored on chance node) */
-  priors?: Record<string, number>
 }
 
 export type TreeNode = Node<TreeNodeData>
@@ -49,6 +47,15 @@ export interface PathResult {
   probability: number
 }
 
+export interface RiskProfile {
+  /** Distinct payoffs, lowest first. `cumulative` is the probability of this payoff or a lower one. */
+  outcomes: { payoff: number; probability: number; cumulative: number }[]
+  expectedValue: number
+  totalProbability: number
+  minPayoff: number
+  maxPayoff: number
+}
+
 export interface TornadoEntry {
   label: string
   base: number
@@ -63,6 +70,8 @@ export interface SensitivityVariable {
   type: 'probability' | 'payoff' | 'terminal_payoff'
   label: string
   currentValue: number
+  /** Highest possible value of a probability: the total of its chance node, 1 in a valid tree */
+  max?: number
   description?: string
   edgeId?: string
   nodeId?: string
@@ -73,6 +82,7 @@ export interface SensitivityResult {
   baseEmv: number
   lowValue: number
   highValue: number
+  /** Root EMV at lowValue and at highValue */
   lowEmv: number
   highEmv: number
   impact: number
@@ -82,7 +92,8 @@ export interface SensitivityResult {
 export interface TwoWayResult {
   var1: SensitivityVariable
   var2: SensitivityVariable
-  grid: number[][] // 2D array of EMV values
+  /** EMV per [y][x]. null where the two values cannot both be true */
+  grid: (number | null)[][]
   xValues: number[]
   yValues: number[]
 }

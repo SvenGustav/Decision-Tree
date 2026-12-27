@@ -8,11 +8,16 @@ import {
   type EdgeChange,
 } from '@xyflow/react'
 import type { TreeNode, TreeEdge, TreeSnapshot } from '../types/tree'
-import { computeEMV } from '../engine/emv'
+import { computeEMV, wouldCreateCycle } from '../engine/emv'
+import { forgetPriors } from '../engine/bayesian'
+import { NODE_TYPES, parseSnapshot } from '../utils/snapshot'
 
-let idCounter = 1
-function nextId(prefix: string) {
-  return `${prefix}-${idCounter++}`
+/** An id that is not in use yet, also when the tree came from a file or from an earlier visit. */
+function nextId(prefix: string, taken: { id: string }[]) {
+  const ids = new Set(taken.map((item) => item.id))
+  let n = 1
+  while (ids.has(`${prefix}-${n}`)) n++
+  return `${prefix}-${n}`
 }
 
 interface TreeStore {
@@ -39,6 +44,8 @@ interface TreeStore {
 
   // EMV engine
   runEMV: () => void
+  /** Replace the branches (probabilities, for example) of the current tree; the selection stays */
+  setEdges: (edges: TreeEdge[]) => void
 
   // Persist
   loadSnapshot: (snap: TreeSnapshot) => void
@@ -55,7 +62,13 @@ interface TreeStore {
 
 const STORAGE_KEY = 'risktree_snapshot'
 
+let saveTimer: ReturnType<typeof setTimeout> | undefined
+let flushSave: (() => void) | null = null
+
 function saveToStorage(nodes: TreeNode[], edges: TreeEdge[]) {
+  // A save that is still waiting is older than this one
+  clearTimeout(saveTimer)
+  flushSave = null
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ nodes, edges }))
   } catch {
@@ -63,22 +76,32 @@ function saveToStorage(nodes: TreeNode[], edges: TreeEdge[]) {
   }
 }
 
-let saveTimer: ReturnType<typeof setTimeout> | null = null
 function debouncedSave(nodes: TreeNode[], edges: TreeEdge[]) {
-  if (saveTimer) clearTimeout(saveTimer)
-  saveTimer = setTimeout(() => saveToStorage(nodes, edges), 1000)
+  clearTimeout(saveTimer)
+  flushSave = () => saveToStorage(nodes, edges)
+  saveTimer = setTimeout(flushSave, 1000)
 }
+
+// Do not lose an edit made in the last second before the tab closes
+window.addEventListener('pagehide', () => flushSave?.())
 
 function defaultTree(): { nodes: TreeNode[]; edges: TreeEdge[] } {
   // Try to load from localStorage
+  let raw: string | null = null
   try {
-    const raw = localStorage.getItem(STORAGE_KEY)
+    raw = localStorage.getItem(STORAGE_KEY)
     if (raw) {
-      const parsed = JSON.parse(raw) as TreeSnapshot
-      if (parsed.nodes?.length) return parsed
+      const saved = parseSnapshot(JSON.parse(raw))
+      if (saved.nodes.length > 0) return saved
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    // The next save overwrites this tree, so keep what could not be read
+    console.warn('The saved tree could not be loaded; a copy is kept in localStorage.', err)
+    try {
+      if (raw) localStorage.setItem(`${STORAGE_KEY}_unreadable`, raw)
+    } catch {
+      // storage is not available
+    }
   }
 
   // Default: small example tree
@@ -164,6 +187,16 @@ function applyEMV(nodes: TreeNode[], edges: TreeEdge[]): { nodes: TreeNode[]; ed
 const { nodes: initNodes, edges: initEdges } = defaultTree()
 const { nodes: emvNodes, edges: emvEdges } = applyEMV(initNodes, initEdges)
 
+/** The Delete key removes nodes and branches through React Flow, not through deleteNode or deleteEdge. */
+function afterRemoval() {
+  const { nodes, edges, selectedNodeId, selectedEdgeId, runEMV } = useTreeStore.getState()
+  useTreeStore.setState({
+    selectedNodeId: nodes.some((n) => n.id === selectedNodeId) ? selectedNodeId : null,
+    selectedEdgeId: edges.some((e) => e.id === selectedEdgeId) ? selectedEdgeId : null,
+  })
+  runEMV()
+}
+
 export const useTreeStore = create<TreeStore>((set, get) => ({
   nodes: emvNodes,
   edges: emvEdges,
@@ -175,19 +208,22 @@ export const useTreeStore = create<TreeStore>((set, get) => ({
   onNodesChange(changes) {
     const nodes = applyNodeChanges(changes, get().nodes) as TreeNode[]
     set({ nodes })
-    debouncedSave(nodes, get().edges)
+    if (changes.some((c) => c.type === 'remove')) afterRemoval()
+    else debouncedSave(nodes, get().edges)
   },
 
   onEdgesChange(changes) {
     const edges = applyEdgeChanges(changes, get().edges) as TreeEdge[]
     set({ edges })
-    debouncedSave(get().nodes, edges)
+    if (changes.some((c) => c.type === 'remove')) afterRemoval()
+    else debouncedSave(get().nodes, edges)
   },
 
   onConnect(connection) {
+    if (wouldCreateCycle(get().edges, connection.source, connection.target)) return
     const newEdge: TreeEdge = {
       ...connection,
-      id: nextId('e'),
+      id: nextId('e', get().edges),
       source: connection.source,
       target: connection.target,
       data: { label: 'Branch', probability: undefined, payoff: 0, isOptimal: false },
@@ -199,21 +235,26 @@ export const useTreeStore = create<TreeStore>((set, get) => ({
   },
 
   addNode(kind, position = { x: 300, y: 300 }) {
-    const id = nextId(kind === 'decision' ? 'd' : kind === 'chance' ? 'c' : 't')
-    const typeMap = { decision: 'decisionNode', chance: 'chanceNode', terminal: 'terminalNode' }
+    const id = nextId(kind === 'decision' ? 'd' : kind === 'chance' ? 'c' : 't', get().nodes)
+    // Step aside when there is a node in this exact spot, or the new one would hide it
+    let { x, y } = position
+    while (get().nodes.some((n) => n.position.x === x && n.position.y === y)) {
+      x += 30
+      y += 30
+    }
     const node: TreeNode = {
       id,
-      type: typeMap[kind],
-      position,
+      type: NODE_TYPES[kind],
+      position: { x, y },
       data: {
         kind,
         label: kind === 'decision' ? 'Decision' : kind === 'chance' ? 'Chance' : 'Terminal',
         payoff: kind === 'terminal' ? 0 : undefined,
       },
     }
-    const nodes = [...get().nodes, node]
-    set({ nodes })
-    debouncedSave(nodes, get().edges)
+    const { nodes, edges } = applyEMV([...get().nodes, node], get().edges)
+    set({ nodes, edges })
+    debouncedSave(nodes, edges)
   },
 
   updateNodeData(id, data) {
@@ -226,9 +267,12 @@ export const useTreeStore = create<TreeStore>((set, get) => ({
   },
 
   updateEdgeData(id, data) {
-    const edges = get().edges.map((e) =>
-      e.id === id ? { ...e, data: { ...e.data, ...data } } : e,
-    )
+    let edges = get().edges
+    const edge = edges.find((e) => e.id === id)
+    if (!edge) return
+    // A probability that is typed in replaces the result of a Bayesian update
+    if (data?.probability !== undefined) edges = forgetPriors(edge.source, edges)
+    edges = edges.map((e) => (e.id === id ? { ...e, data: { ...e.data, ...data } } : e))
     const { nodes: n2, edges: e2 } = applyEMV(get().nodes, edges)
     set({ nodes: n2, edges: e2 })
     debouncedSave(n2, e2)
@@ -259,6 +303,12 @@ export const useTreeStore = create<TreeStore>((set, get) => ({
 
   runEMV() {
     const { nodes: n2, edges: e2 } = applyEMV(get().nodes, get().edges)
+    set({ nodes: n2, edges: e2 })
+    debouncedSave(n2, e2)
+  },
+
+  setEdges(edges) {
+    const { nodes: n2, edges: e2 } = applyEMV(get().nodes, edges)
     set({ nodes: n2, edges: e2 })
     debouncedSave(n2, e2)
   },

@@ -34,7 +34,7 @@ export function SensitivityDetail({ variables, nodes, edges, baseEmv }: Sensitiv
 
   const oneWayResult = useMemo(() => {
     if (!selectedVariable) return null
-    return runOneWaySensitivity(nodes, edges, selectedVariable, range, 20)
+    return runOneWaySensitivity(nodes, edges, selectedVariable, range)
   }, [selectedVariable, nodes, edges, range])
 
   const sensitivityPath = useMemo(() => {
@@ -142,6 +142,10 @@ export function SensitivityDetail({ variables, nodes, edges, baseEmv }: Sensitiv
             style={{ width: '100%' }}
           />
         </div>
+        <div style={{ gridColumn: '1 / -1', fontSize: 11, color: palette.gray[500] }}>
+          Payoffs vary by a percentage of their size, probabilities by percentage points. When one probability
+          changes, the other branches of the same node share the rest in their current proportions.
+        </div>
       </div>
 
       {/* View Toggle */}
@@ -150,8 +154,8 @@ export function SensitivityDetail({ variables, nodes, edges, baseEmv }: Sensitiv
           onClick={() => setActiveView('oneWay')}
           style={{
             padding: '8px 16px',
-            background: activeView === 'oneWay' ? palette.decision.base : 'white',
-            border: `1px solid ${activeView === 'oneWay' ? palette.decision.base : palette.gray[300]}`,
+            background: activeView === 'oneWay' ? palette.decision.optimal : 'white',
+            border: `1px solid ${activeView === 'oneWay' ? palette.decision.optimal : palette.gray[300]}`,
             borderRadius: 6,
             color: activeView === 'oneWay' ? 'white' : palette.gray[600],
             fontSize: 13,
@@ -165,8 +169,8 @@ export function SensitivityDetail({ variables, nodes, edges, baseEmv }: Sensitiv
           onClick={() => setActiveView('twoWay')}
           style={{
             padding: '8px 16px',
-            background: activeView === 'twoWay' ? palette.decision.base : 'white',
-            border: `1px solid ${activeView === 'twoWay' ? palette.decision.base : palette.gray[300]}`,
+            background: activeView === 'twoWay' ? palette.decision.optimal : 'white',
+            border: `1px solid ${activeView === 'twoWay' ? palette.decision.optimal : palette.gray[300]}`,
             borderRadius: 6,
             color: activeView === 'twoWay' ? 'white' : palette.gray[600],
             fontSize: 13,
@@ -265,14 +269,14 @@ function OneWayResult({
           color={palette.gray[600]}
         />
         <MetricBox
-          label="Low EMV"
-          value={lowEmv.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          label="Lowest EMV"
+          value={Math.min(lowEmv, highEmv).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           color={palette.error}
           icon={<ArrowDown size={14} />}
         />
         <MetricBox
-          label="High EMV"
-          value={highEmv.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          label="Highest EMV"
+          value={Math.max(lowEmv, highEmv).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           color={palette.success}
           icon={<ArrowUp size={14} />}
         />
@@ -294,6 +298,8 @@ function OneWayResult({
               <CartesianGrid strokeDasharray="3 3" stroke={palette.gray[200]} vertical={false} />
               <XAxis
                 dataKey="value"
+                type="number"
+                domain={['dataMin', 'dataMax']}
                 tickFormatter={formatX}
                 tick={{ fontSize: 11, fill: palette.gray[500] }}
                 axisLine={{ stroke: palette.gray[300] }}
@@ -349,7 +355,7 @@ function OneWayResult({
                     strokeWidth={2}
                     label={{
                       value: `Decision flips at ${formatX(xVal)}`,
-                      position: 'insideTopRight',
+                      position: 'insideBottomRight',
                       fontSize: 10,
                       fill: palette.warning,
                     }}
@@ -407,9 +413,11 @@ function OneWayResult({
         borderLeft: `3px solid ${isPositive ? palette.success : palette.error}`,
       }}>
         <p style={{ margin: 0, fontSize: 12, color: palette.gray[600] }}>
-          {isPositive
-            ? `Increasing ${variable.label} improves the EMV. Higher values favor the current optimal decision.`
-            : `Increasing ${variable.label} reduces the EMV. Lower values are preferable.`
+          {impact < 0.005
+            ? `Changing ${variable.label} within this range does not change the EMV.`
+            : isPositive
+              ? `Increasing ${variable.label} raises the EMV.`
+              : `Increasing ${variable.label} lowers the EMV.`
           }
           {' '}Sensitivity impact: <strong>{percentChange.toFixed(1)}% of base EMV</strong>{' '}
           (<strong>{impact > Math.abs(baseEmv) * 0.2 ? 'high' : impact > Math.abs(baseEmv) * 0.05 ? 'medium' : 'low'}</strong> sensitivity).
@@ -422,25 +430,25 @@ function OneWayResult({
 function TwoWayResult({ result }: { result: ReturnType<typeof runTwoWaySensitivity> }) {
   const { var1, var2, grid, xValues, yValues } = result
   
-  const minVal = Math.min(...grid.flat())
-  const maxVal = Math.max(...grid.flat())
+  const possible = grid.flat().filter((val) => val !== null)
+  if (possible.length === 0) {
+    return (
+      <p style={{ fontSize: 13, color: palette.gray[600] }}>
+        No combination in this range is possible: together these two branches always have to make up 100%. Pick
+        another variable, or a wider range.
+      </p>
+    )
+  }
+  const minVal = Math.min(...possible)
+  const maxVal = Math.max(...possible)
   
-  // Color scale function
+  // Red to yellow to green, the same stops as the legend below the grid
+  const stops = [[239, 68, 68], [251, 191, 36], [16, 185, 129]]
   const getColor = (val: number) => {
-    const t = (val - minVal) / (maxVal - minVal || 1)
-    if (t < 0.5) {
-      // Red to yellow
-      const r = 239
-      const g = Math.round(68 + (251 - 68) * (t * 2))
-      const b = Math.round(68 + (191 - 68) * (t * 2))
-      return `rgb(${r},${g},${b})`
-    } else {
-      // Yellow to green
-      const r = Math.round(251 + (16 - 251) * ((t - 0.5) * 2))
-      const g = 191
-      const b = Math.round(36 + (185 - 36) * ((t - 0.5) * 2))
-      return `rgb(${r},${g},${b})`
-    }
+    const t = ((val - minVal) / (maxVal - minVal || 1)) * 2
+    const [from, to] = t < 1 ? [stops[0], stops[1]] : [stops[1], stops[2]]
+    const part = t < 1 ? t : t - 1
+    return `rgb(${from.map((c, i) => Math.round(c + (to[i] - c) * part)).join(',')})`
   }
 
   return (
@@ -459,7 +467,7 @@ function TwoWayResult({ result }: { result: ReturnType<typeof runTwoWaySensitivi
         {/* Header row with var1 values */}
         <div style={{ display: 'flex', alignItems: 'center' }}>
           <div style={{ width: 60, fontSize: 10, color: palette.gray[500], textAlign: 'right', paddingRight: 8 }}>
-            {var2.label.split('→').pop()?.trim().substring(0, 8)}
+            {var2.label.split('→').pop()?.replace(/\)$/, '').trim().substring(0, 8)}
           </div>
           <div style={{ display: 'flex', gap: 2 }}>
             {xValues.map((x, i) => (
@@ -482,7 +490,13 @@ function TwoWayResult({ result }: { result: ReturnType<typeof runTwoWaySensitivi
               {var2.type === 'probability' ? `${(yValues[rowIdx] * 100).toFixed(0)}%` : yValues[rowIdx].toFixed(0)}
             </div>
             <div style={{ display: 'flex', gap: 2 }}>
-              {row.map((val, colIdx) => (
+              {row.map((val, colIdx) => val === null ? (
+                <div
+                  key={colIdx}
+                  style={{ width: 48, height: 32, background: palette.gray[100], borderRadius: 3 }}
+                  title="These two probabilities cannot both be true"
+                />
+              ) : (
                 <div
                   key={colIdx}
                   style={{

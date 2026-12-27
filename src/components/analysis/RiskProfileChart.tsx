@@ -5,55 +5,42 @@ import {
   YAxis,
   Tooltip,
   ResponsiveContainer,
-
   CartesianGrid,
   ReferenceLine,
   Area,
   AreaChart,
 } from 'recharts'
-import type { PathResult } from '../../types/tree'
+import type { RiskProfile } from '../../types/tree'
 import { palette } from '../../theme'
 
 interface RiskProfileChartProps {
-  paths: PathResult[]
+  profile: RiskProfile | null
 }
 
-export function RiskProfileChart({ paths }: RiskProfileChartProps) {
-  if (paths.length === 0) {
+const formatPayoff = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 2 })
+
+export function RiskProfileChart({ profile }: RiskProfileChartProps) {
+  if (!profile) {
     return <EmptyState msg="No paths found. Build a complete tree first." />
   }
 
-  // Group by payoff (in case of duplicate payoffs)
-  const grouped = new Map<number, number>()
-  for (const p of paths) {
-    grouped.set(p.totalPayoff, (grouped.get(p.totalPayoff) ?? 0) + p.probability)
-  }
+  const { outcomes, expectedValue, totalProbability, minPayoff, maxPayoff } = profile
 
-  const sorted = Array.from(grouped.entries()).sort((a, b) => a[0] - b[0])
+  // Both charts share one payoff axis that is to scale, with some room on either side of the outcomes
+  const margin = (maxPayoff - minPayoff) * 0.08 || Math.max(1, Math.abs(maxPayoff) * 0.1)
+  const domain = [minPayoff - margin, maxPayoff + margin]
 
-  // Calculate statistics
-  const totalProb = paths.reduce((sum, p) => sum + p.probability, 0)
-  const expectedValue = paths.reduce((sum, p) => sum + p.totalPayoff * p.probability, 0)
-  const minPayoff = Math.min(...paths.map(p => p.totalPayoff))
-  const maxPayoff = Math.max(...paths.map(p => p.totalPayoff))
-
-  // PMF data
-  const pmfData = sorted.map(([payoff, prob]) => ({
-    payoff: payoff.toFixed(0),
-    payoffRaw: payoff,
-    probability: parseFloat((prob * 100).toFixed(2)),
+  const pmfData = outcomes.map(({ payoff, probability }) => ({
+    payoff,
+    probability: parseFloat((probability * 100).toFixed(2)),
   }))
 
-  // CDF data
-  let cumSum = 0
-  const cdfData = sorted.map(([payoff, prob]) => {
-    cumSum += prob
-    return {
-      payoff: payoff.toFixed(0),
-      payoffRaw: payoff,
-      cdf: parseFloat((cumSum * 100).toFixed(2)),
-    }
-  })
+  // Start at 0% before the first outcome, and hold the last level after the final one
+  const cdfData = [
+    { payoff: domain[0], cdf: 0 },
+    ...outcomes.map(({ payoff, cumulative }) => ({ payoff, cdf: parseFloat((cumulative * 100).toFixed(2)) })),
+    { payoff: domain[1], cdf: parseFloat((totalProbability * 100).toFixed(2)) },
+  ]
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 28 }}>
@@ -68,9 +55,9 @@ export function RiskProfileChart({ paths }: RiskProfileChartProps) {
         border: `1px solid ${palette.info}20`,
       }}>
         <StatBox label="Expected Value" value={expectedValue.toFixed(2)} color={palette.info} />
-        <StatBox label="Min Payoff" value={minPayoff.toFixed(0)} color={palette.error} />
-        <StatBox label="Max Payoff" value={maxPayoff.toFixed(0)} color={palette.success} />
-        <StatBox label="Total Prob" value={`${(totalProb * 100).toFixed(1)}%`} color={palette.gray[600]} />
+        <StatBox label="Min Payoff" value={formatPayoff(minPayoff)} color={palette.error} />
+        <StatBox label="Max Payoff" value={formatPayoff(maxPayoff)} color={palette.success} />
+        <StatBox label="Total Prob" value={`${(totalProbability * 100).toFixed(1)}%`} color={palette.gray[600]} />
       </div>
 
       {/* PMF Chart */}
@@ -86,6 +73,9 @@ export function RiskProfileChart({ paths }: RiskProfileChartProps) {
             <CartesianGrid strokeDasharray="3 3" stroke={palette.gray[200]} vertical={false} />
             <XAxis 
               dataKey="payoff" 
+              type="number"
+              domain={domain}
+              tickFormatter={formatPayoff}
               tick={{ fontSize: 11, fill: palette.gray[500] }}
               axisLine={{ stroke: palette.gray[300] }}
               tickLine={{ stroke: palette.gray[300] }}
@@ -104,10 +94,10 @@ export function RiskProfileChart({ paths }: RiskProfileChartProps) {
                 boxShadow: '0 4px 20px rgba(0,0,0,0.15)',
               }}
               formatter={(v) => [`${(v as number).toFixed(2)}%`, 'Probability']}
-              labelFormatter={(l) => `Payoff: ${l}`}
+              labelFormatter={(l) => `Payoff: ${formatPayoff(l as number)}`}
             />
             <ReferenceLine 
-              x={expectedValue.toFixed(0)} 
+              x={expectedValue}
               stroke={palette.info}
               strokeDasharray="4 2"
               strokeWidth={2}
@@ -119,6 +109,7 @@ export function RiskProfileChart({ paths }: RiskProfileChartProps) {
               strokeWidth={1}
               radius={[4, 4, 0, 0]} 
               name="Probability"
+              barSize={24}
             />
           </BarChart>
         </ResponsiveContainer>
@@ -148,6 +139,9 @@ export function RiskProfileChart({ paths }: RiskProfileChartProps) {
             <CartesianGrid strokeDasharray="3 3" stroke={palette.gray[200]} vertical={false} />
             <XAxis 
               dataKey="payoff" 
+              type="number"
+              domain={domain}
+              tickFormatter={formatPayoff}
               tick={{ fontSize: 11, fill: palette.gray[500] }}
               axisLine={{ stroke: palette.gray[300] }}
               tickLine={{ stroke: palette.gray[300] }}
@@ -167,7 +161,7 @@ export function RiskProfileChart({ paths }: RiskProfileChartProps) {
                 boxShadow: '0 4px 20px rgba(0,0,0,0.15)',
               }}
               formatter={(v) => [`${(v as number).toFixed(2)}%`, 'Cumulative Probability']}
-              labelFormatter={(l) => `Payoff ≤ ${l}`}
+              labelFormatter={(l) => `Payoff ≤ ${formatPayoff(l as number)}`}
             />
             <Area 
               type="stepAfter" 
@@ -204,10 +198,10 @@ export function RiskProfileChart({ paths }: RiskProfileChartProps) {
         </div>
         <div style={{ fontSize: 12, color: palette.gray[600], lineHeight: 1.6 }}>
           The expected value of this decision is <strong>{expectedValue.toFixed(2)}</strong>.
-          {' '}There is a {(cumSum * 100).toFixed(1)}% probability of outcomes ranging from{' '}
-          <strong style={{ color: minPayoff < 0 ? palette.error : palette.success }}>{minPayoff.toFixed(0)}</strong>
+          {' '}There is a {(totalProbability * 100).toFixed(1)}% probability of outcomes ranging from{' '}
+          <strong style={{ color: minPayoff < 0 ? palette.error : palette.success }}>{formatPayoff(minPayoff)}</strong>
           {' '}to{' '}
-          <strong style={{ color: palette.success }}>{maxPayoff.toFixed(0)}</strong>.
+          <strong style={{ color: palette.success }}>{formatPayoff(maxPayoff)}</strong>.
           {' '}The distribution shows the full range of possible outcomes and their likelihoods.
         </div>
       </div>

@@ -59,10 +59,11 @@ export function TornadoChart({ entries, baseEmv }: TornadoChartProps) {
         border: `1px solid ${palette.decision.border}20`,
       }}>
         <div style={{ fontSize: 13, color: palette.gray[600] }}>
-          Base EMV: <strong style={{ color: palette.decision.base, fontSize: 16 }}>{baseEmv.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+          Base EMV: <strong style={{ color: palette.decision.optimal, fontSize: 16 }}>{baseEmv.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
         </div>
         <div style={{ fontSize: 12, color: palette.gray[500], marginTop: 4 }}>
-          Each bar shows EMV range when input varies ±20%
+          Each bar shows the EMV range when one input varies: payoffs by ±20%, probabilities by ±20 percentage points
+          (the other branches of the node take up the difference)
         </div>
       </div>
 
@@ -70,7 +71,7 @@ export function TornadoChart({ entries, baseEmv }: TornadoChartProps) {
         <BarChart
           layout="vertical"
           data={data}
-          margin={{ top: 8, right: 80, left: 8, bottom: 8 }}
+          margin={{ top: 20, right: 80, left: 8, bottom: 8 }}
         >
           <XAxis 
             type="number" 
@@ -119,7 +120,8 @@ export function TornadoChart({ entries, baseEmv }: TornadoChartProps) {
             {data.map((entry, idx) => {
               // Color based on impact intensity
               const impactRatio = entry.range / maxRange
-              const isNegative = entry.low < baseEmv
+              // entry.low is rounded, so compare it with the rounded base
+              const isNegative = entry.low < entry.base
               const opacity = 0.4 + impactRatio * 0.6
               
               return (
@@ -149,7 +151,7 @@ export function TornadoChart({ entries, baseEmv }: TornadoChartProps) {
       }}>
         <strong style={{ color: palette.gray[700] }}>Interpretation:</strong> Bars sorted by impact (widest = most influential). 
         <span style={{ color: palette.error }}> Red</span> = can reduce EMV below base; 
-        <span style={{ color: palette.success }}> Green</span> = can increase above base.
+        <span style={{ color: palette.success }}> Green</span> = can only increase it.
         Width indicates sensitivity magnitude.
       </div>
     </div>
