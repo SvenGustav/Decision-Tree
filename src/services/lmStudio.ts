@@ -201,22 +201,12 @@ export async function* streamChat(
   }
 }
 
-/** Fetch available model IDs from LM Studio. Returns [] if server is unreachable. */
+/** Fetch available model IDs from LM Studio. Throws if the server is unreachable or does not answer with a list. */
 export async function fetchModels(baseUrl: string): Promise<string[]> {
-  try {
-    const res = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/models`, {
-      signal: AbortSignal.timeout(3000),
-    })
-    if (!res.ok) return []
-    const data = (await res.json()) as { data?: { id: string }[] }
-    return (data.data ?? []).map((m) => m.id)
-  } catch {
-    return []
-  }
-}
-
-/** Quick connectivity check — resolves true if the server responds at all. */
-export async function pingServer(baseUrl: string): Promise<boolean> {
-  const models = await fetchModels(baseUrl)
-  return models.length >= 0 // even an empty list means the server is up
+  const res = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/models`, {
+    signal: AbortSignal.timeout(3000),
+  })
+  if (!res.ok) throw new Error(`LM Studio returned ${res.status}`)
+  const data = (await res.json()) as { data?: { id: string }[] }
+  return (data.data ?? []).map((m) => m.id)
 }
