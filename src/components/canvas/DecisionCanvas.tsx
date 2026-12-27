@@ -1,17 +1,20 @@
-import { useCallback } from 'react'
+import { useCallback, useState } from 'react'
 import {
   ReactFlow,
   Background,
   Controls,
   MiniMap,
   BackgroundVariant,
+  type Connection,
+  type ReactFlowInstance,
 } from '@xyflow/react'
 import { useTreeStore } from '../../store/treeStore'
 import { DecisionNode } from './nodes/DecisionNode'
 import { ChanceNode } from './nodes/ChanceNode'
 import { TerminalNode } from './nodes/TerminalNode'
 import { BranchEdge } from './edges/BranchEdge'
-import type { TreeNode } from '../../types/tree'
+import type { TreeEdge, TreeNode } from '../../types/tree'
+import { wouldCreateCycle } from '../../engine/emv'
 import { palette } from '../../theme'
 
 const nodeTypes = {
@@ -41,15 +44,21 @@ export function DecisionCanvas() {
     setSelectedEdge(null)
   }, [setSelectedNode, setSelectedEdge])
 
-  // Double-click on canvas to add a decision node at that position
+  const [flow, setFlow] = useState<ReactFlowInstance<TreeNode, TreeEdge> | null>(null)
+
+  // Double-click on empty canvas to add a decision node at that position, whatever the zoom and pan
   const onPaneDoubleClick = useCallback(
     (event: React.MouseEvent) => {
-      const target = event.target as HTMLElement
-      if (target.closest('.react-flow__node')) return
-      const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect()
-      addNode('decision', { x: event.clientX - bounds.left - 44, y: event.clientY - bounds.top - 44 })
+      if (!flow || !(event.target as HTMLElement).classList.contains('react-flow__pane')) return
+      const { x, y } = flow.screenToFlowPosition({ x: event.clientX, y: event.clientY })
+      addNode('decision', { x: x - 44, y: y - 44 })
     },
-    [addNode],
+    [addNode, flow],
+  )
+
+  const isValidConnection = useCallback(
+    (c: Connection | TreeEdge) => !wouldCreateCycle(edges, c.source, c.target),
+    [edges],
   )
 
   const getMinimapNodeColor = (n: TreeNode) => {
@@ -67,8 +76,11 @@ export function DecisionCanvas() {
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={onConnect}
+        onInit={setFlow}
+        isValidConnection={isValidConnection}
         onPaneClick={onPaneClick}
         onDoubleClick={onPaneDoubleClick}
+        zoomOnDoubleClick={false}
         nodeTypes={nodeTypes as unknown as typeof nodeTypes}
         edgeTypes={edgeTypes}
         defaultEdgeOptions={{ type: 'default' }}

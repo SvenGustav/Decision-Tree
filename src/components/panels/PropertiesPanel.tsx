@@ -1,14 +1,13 @@
 import { useState } from 'react'
 import { Trash2, AlertTriangle, CheckCircle2, Info, GitBranch, Calculator, RotateCcw } from 'lucide-react'
 import { useTreeStore } from '../../store/treeStore'
-import { normalizeProbabilities, bayesianSwap, restorePriors } from '../../engine/bayesian'
+import { normalizeProbabilities, bayesianSwap, evidenceProbability, restorePriors } from '../../engine/bayesian'
+import { PROBABILITY_TOLERANCE, probabilitySum } from '../../engine/emv'
+import { NumberInput } from './NumberInput'
 import { palette, panelTheme } from '../../theme'
 
-function probTotal(edges: ReturnType<typeof useTreeStore.getState>['edges'], nodeId: string) {
-  return edges
-    .filter((e) => e.source === nodeId)
-    .reduce((s, e) => s + (e.data?.probability ?? 0), 0)
-}
+/** 0.4 → "40%", 0.125 → "12.5%" */
+const formatPercent = (probability: number) => `${parseFloat((probability * 100).toFixed(1))}%`
 
 export function PropertiesPanel() {
   const store = useTreeStore()
@@ -75,13 +74,13 @@ function NodePanel({
   node: ReturnType<typeof useTreeStore.getState>['nodes'][number]
   store: ReturnType<typeof useTreeStore.getState>
 }) {
-  const { updateNodeData, deleteNode, loadSnapshot, edges, nodes } = store
+  const { updateNodeData, deleteNode, setEdges, edges, nodes } = store
   const d = node.data
   
   const kindColors = {
-    decision: palette.decision.base,
-    chance: palette.chance.base,
-    terminal: palette.terminal.positive.base,
+    decision: palette.decision.optimal,
+    chance: palette.chance.optimal,
+    terminal: palette.terminal.positive.optimal,
   }
   const kindLabels = {
     decision: 'Decision Node',
@@ -135,10 +134,10 @@ function NodePanel({
       {d.kind === 'terminal' && (
         <FormField label="Payoff" id={`payoff-${node.id}`} hint="Final value at this outcome">
           <StyledInput
+            key={node.id}
             id={`payoff-${node.id}`}
-            type="number"
             value={d.payoff ?? 0}
-            onChange={(e) => updateNodeData(node.id, { payoff: parseFloat(e.target.value) || 0 })}
+            onValueChange={(payoff) => updateNodeData(node.id, { payoff })}
           />
         </FormField>
       )}
@@ -153,14 +152,15 @@ function NodePanel({
             nodeId={node.id}
             edges={edges}
             nodes={nodes}
-            loadSnapshot={loadSnapshot}
+            setEdges={setEdges}
             updateEdgeData={store.updateEdgeData}
           />
           <BayesianSection
+            key={node.id}
             nodeId={node.id}
             nodes={nodes}
             edges={edges}
-            loadSnapshot={loadSnapshot}
+            setEdges={setEdges}
           />
         </>
       )}
@@ -174,12 +174,12 @@ function BayesianSection({
   nodeId,
   nodes,
   edges,
-  loadSnapshot,
+  setEdges,
 }: {
   nodeId: string
   nodes: ReturnType<typeof useTreeStore.getState>['nodes']
   edges: ReturnType<typeof useTreeStore.getState>['edges']
-  loadSnapshot: ReturnType<typeof useTreeStore.getState>['loadSnapshot']
+  setEdges: ReturnType<typeof useTreeStore.getState>['setEdges']
 }) {
   const [showLikelihoods, setShowLikelihoods] = useState(false)
   const [likelihoods, setLikelihoods] = useState<Record<string, number>>({})
@@ -187,15 +187,10 @@ function BayesianSection({
   const outgoing = edges.filter((e) => e.source === nodeId)
   const hasPriors = outgoing.some(e => e.data?.priorProbability !== undefined)
 
-  const handleApplyBayesian = () => {
-    const { newEdges } = bayesianSwap(nodeId, nodes, edges, likelihoods)
-    loadSnapshot({ nodes, edges: newEdges })
-  }
+  const canApply = evidenceProbability(nodeId, edges, likelihoods) > 0
 
-  const handleRestore = () => {
-    const newEdges = restorePriors(nodeId, edges)
-    loadSnapshot({ nodes, edges: newEdges })
-  }
+  const handleApplyBayesian = () => setEdges(bayesianSwap(nodeId, edges, likelihoods))
+  const handleRestore = () => setEdges(restorePriors(nodeId, edges))
 
   if (!showLikelihoods) {
     return (
@@ -206,8 +201,8 @@ function BayesianSection({
         borderRadius: 8,
       }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-          <GitBranch size={14} color={palette.chance.base} />
-          <span style={{ fontSize: 12, fontWeight: 600, color: palette.chance.base }}>
+          <GitBranch size={14} color={palette.chance.optimal} />
+          <span style={{ fontSize: 12, fontWeight: 600, color: palette.chance.optimal }}>
             Bayesian Analysis
           </span>
         </div>
@@ -219,7 +214,7 @@ function BayesianSection({
             onClick={() => {
               const initial: Record<string, number> = {}
               for (const edge of outgoing) {
-                initial[edge.id] = 0.5
+                initial[edge.id] = edge.data?.bayesLikelihood ?? 0.5
               }
               setLikelihoods(initial)
               setShowLikelihoods(true)
@@ -277,7 +272,7 @@ function BayesianSection({
       borderRadius: 8,
     }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-        <span style={{ fontSize: 12, fontWeight: 600, color: palette.chance.base }}>
+        <span style={{ fontSize: 12, fontWeight: 600, color: palette.chance.optimal }}>
           Likelihoods P(E|Outcome)
         </span>
         <button
@@ -315,16 +310,12 @@ function BayesianSection({
                   }))}
                   style={{ flex: 1 }}
                 />
-                <input
-                  type="number"
+                <NumberInput
                   min={0}
                   max={1}
                   step={0.01}
                   value={likelihoods[edge.id] ?? 0.5}
-                  onChange={(e) => setLikelihoods(prev => ({
-                    ...prev,
-                    [edge.id]: parseFloat(e.target.value) || 0
-                  }))}
+                  onValueChange={(likelihood) => setLikelihoods(prev => ({ ...prev, [edge.id]: likelihood }))}
                   style={{
                     width: 56,
                     padding: '4px 6px',
@@ -342,17 +333,19 @@ function BayesianSection({
 
       <button
         onClick={handleApplyBayesian}
+        disabled={!canApply}
+        title={canApply ? undefined : 'With these likelihoods the evidence cannot happen'}
         style={{
           width: '100%',
           marginTop: 12,
           padding: '10px',
-          background: palette.chance.borderActive,
+          background: canApply ? palette.chance.borderActive : palette.gray[400],
           border: 'none',
           borderRadius: 6,
           color: 'white',
           fontSize: 12,
           fontWeight: 600,
-          cursor: 'pointer',
+          cursor: canApply ? 'pointer' : 'not-allowed',
         }}
       >
         Apply Bayesian Update
@@ -370,7 +363,7 @@ function EdgePanel({
   store: ReturnType<typeof useTreeStore.getState>
   parentChanceNode?: ReturnType<typeof useTreeStore.getState>['nodes'][number]
 }) {
-  const { updateEdgeData, deleteEdge, nodes, edges, loadSnapshot } = store
+  const { updateEdgeData, deleteEdge, nodes, edges, setEdges } = store
   const d = edge.data ?? {}
   const sourceNode = nodes.find((n) => n.id === edge.source)
   const targetNode = nodes.find((n) => n.id === edge.target)
@@ -414,21 +407,17 @@ function EdgePanel({
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <StyledInput
+              key={edge.id}
               id={`eprob-${edge.id}`}
-              type="number"
               min={0}
               max={1}
               step={0.01}
               value={d.probability ?? 0}
-              onChange={(e) =>
-                updateEdgeData(edge.id, {
-                  probability: Math.min(1, Math.max(0, parseFloat(e.target.value) || 0)),
-                })
-              }
+              onValueChange={(probability) => updateEdgeData(edge.id, { probability })}
               style={{ flex: 1 }}
             />
             <span style={{ fontSize: 13, color: palette.gray[500], fontWeight: 500 }}>
-              {(d.probability ?? 0) * 100}%
+              {formatPercent(d.probability ?? 0)}
             </span>
           </div>
         </FormField>
@@ -436,10 +425,10 @@ function EdgePanel({
 
       <FormField label="Incremental Payoff" id={`epayoff-${edge.id}`} hint="Added to cumulative path value">
         <StyledInput
+          key={edge.id}
           id={`epayoff-${edge.id}`}
-          type="number"
           value={d.payoff ?? 0}
-          onChange={(e) => updateEdgeData(edge.id, { payoff: parseFloat(e.target.value) || 0 })}
+          onValueChange={(payoff) => updateEdgeData(edge.id, { payoff })}
         />
       </FormField>
 
@@ -448,7 +437,7 @@ function EdgePanel({
           nodeId={parentChanceNode.id}
           edges={edges}
           nodes={nodes}
-          loadSnapshot={loadSnapshot}
+          setEdges={setEdges}
           updateEdgeData={store.updateEdgeData}
           highlightEdgeId={edge.id}
         />
@@ -463,23 +452,23 @@ function BranchProbEditor({
   nodeId,
   edges,
   nodes,
-  loadSnapshot,
+  setEdges,
   updateEdgeData,
   highlightEdgeId,
 }: {
   nodeId: string
   edges: ReturnType<typeof useTreeStore.getState>['edges']
   nodes: ReturnType<typeof useTreeStore.getState>['nodes']
-  loadSnapshot: ReturnType<typeof useTreeStore.getState>['loadSnapshot']
+  setEdges: ReturnType<typeof useTreeStore.getState>['setEdges']
   updateEdgeData: ReturnType<typeof useTreeStore.getState>['updateEdgeData']
   highlightEdgeId?: string
 }) {
   const outgoing = edges.filter((e) => e.source === nodeId)
   if (outgoing.length === 0) return null
 
-  const total = probTotal(edges, nodeId)
+  const total = probabilitySum(edges, nodeId)
   const totalPct = total * 100
-  const isValid = Math.abs(total - 1) < 0.0001
+  const isValid = Math.abs(total - 1) <= PROBABILITY_TOLERANCE
   const remaining = (1 - total) * 100
 
   return (
@@ -529,7 +518,7 @@ function BranchProbEditor({
                 key={e.id}
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: '1fr 80px',
+                  gridTemplateColumns: '1fr 104px',
                   gap: 8,
                   alignItems: 'center',
                   padding: '6px 10px',
@@ -553,18 +542,13 @@ function BranchProbEditor({
                   {e.data?.label ?? targetLabel}
                 </span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <input
-                    type="number"
+                  <NumberInput
                     min={0}
                     max={1}
                     step={0.01}
                     value={prob}
                     aria-label={`Probability for ${targetLabel}`}
-                    onChange={(ev) =>
-                      updateEdgeData(e.id, {
-                        probability: Math.min(1, Math.max(0, parseFloat(ev.target.value) || 0)),
-                      })
-                    }
+                    onValueChange={(probability) => updateEdgeData(e.id, { probability })}
                     style={{
                       width: '100%',
                       height: 32,
@@ -588,7 +572,9 @@ function BranchProbEditor({
                       ev.target.style.boxShadow = 'none'
                     }}
                   />
-                  <span style={{ fontSize: 11, color: palette.gray[400], width: 16 }}>%</span>
+                  <span style={{ fontSize: 11, color: palette.gray[500], width: 36, flexShrink: 0, textAlign: 'right' }}>
+                    {formatPercent(prob)}
+                  </span>
                 </div>
               </div>
             )
@@ -667,10 +653,7 @@ function BranchProbEditor({
         {/* Auto-normalize button */}
         {!isValid && (
           <button
-            onClick={() => {
-              const newEdges = normalizeProbabilities(nodeId, edges)
-              loadSnapshot({ nodes, edges: newEdges })
-            }}
+            onClick={() => setEdges(normalizeProbabilities(nodeId, edges))}
             style={{
               padding: '10px 12px',
               background: palette.decision.optimal,
@@ -702,7 +685,7 @@ function BranchProbEditor({
 
 function EmvCard({ emv, isOptimal, kind }: { emv: number; isOptimal: boolean; kind: string }) {
   const positive = emv >= 0
-  const accentColor = kind === 'decision' ? palette.decision.base : palette.chance.base
+  const accentColor = kind === 'decision' ? palette.decision.optimal : palette.chance.optimal
   
   return (
     <div
@@ -774,37 +757,40 @@ function FormField({
   )
 }
 
-function StyledInput(props: React.InputHTMLAttributes<HTMLInputElement>) {
-  return (
-    <input
-      {...props}
-      style={{
-        width: '100%',
-        height: 40,
-        padding: '0 12px',
-        border: `1px solid ${palette.gray[300]}`,
-        borderRadius: 6,
-        fontSize: 14,
-        fontFamily: 'inherit',
-        background: 'white',
-        color: palette.gray[800],
-        boxSizing: 'border-box',
-        outline: 'none',
-        transition: 'all 0.15s',
-        ...props.style,
-      }}
-      onFocus={(e) => {
-        e.currentTarget.style.borderColor = palette.decision.optimal
-        e.currentTarget.style.boxShadow = `0 0 0 3px ${palette.decision.optimal}15`
-        props.onFocus?.(e)
-      }}
-      onBlur={(e) => {
-        e.currentTarget.style.borderColor = palette.gray[300]
-        e.currentTarget.style.boxShadow = 'none'
-        props.onBlur?.(e)
-      }}
-    />
-  )
+/** A text field, or a number field when onValueChange is given. */
+function StyledInput(
+  props:
+    | (React.InputHTMLAttributes<HTMLInputElement> & { onValueChange?: undefined })
+    | React.ComponentProps<typeof NumberInput>,
+) {
+  const shared = {
+    style: {
+      width: '100%',
+      height: 40,
+      padding: '0 12px',
+      border: `1px solid ${palette.gray[300]}`,
+      borderRadius: 6,
+      fontSize: 14,
+      fontFamily: 'inherit',
+      background: 'white',
+      color: palette.gray[800],
+      boxSizing: 'border-box',
+      outline: 'none',
+      transition: 'all 0.15s',
+      ...props.style,
+    },
+    onFocus: (e: React.FocusEvent<HTMLInputElement>) => {
+      e.currentTarget.style.borderColor = palette.decision.optimal
+      e.currentTarget.style.boxShadow = `0 0 0 3px ${palette.decision.optimal}15`
+    },
+    onBlur: (e: React.FocusEvent<HTMLInputElement>) => {
+      e.currentTarget.style.borderColor = palette.gray[300]
+      e.currentTarget.style.boxShadow = 'none'
+    },
+  } satisfies React.InputHTMLAttributes<HTMLInputElement>
+
+  if (props.onValueChange) return <NumberInput {...props} {...shared} />
+  return <input {...props} {...shared} />
 }
 
 function DangerButton({ label, onConfirm }: { label: string; onConfirm: () => void }) {
